@@ -5,197 +5,230 @@ same whether the state came straight from GameFlow or over a ROS 2 topic
 as JSON. key_command() turns a key press into a GameFlow command.
 
 Keys:
-    0 to 9   before round 1, add or remove that team (teams can also join
-             by pressing OPTIONS on their controller)
-    n        enter the secret roles for the next round
-    r g b y  pick a color while entering roles
-    space    start the round once the roles are in
-    0 to 9   during a round, credit the waiting guess to that team
-    x        drop the waiting guess
-    e        end the round early
+    0 to 9   before a match, add or remove that team: the first team in
+             plays Blue, the second Red and the third Helper (teams can
+             also join by pressing OPTIONS on their controller)
+    n        Blue and Red enter their secret picks; after a match, n
+             starts the next match
+    r g b y  pick the High Value Token color, while entering picks
+    1 2 3    pick neutral zone N1, N2 or N3, while entering picks
+    space    start the match once the picks are in
+    e        end the match early
+
+While a match is played, the panel shows only how many tokens are in each
+zone. Points would give the teams' secret picks away, so they appear only
+once the match is over.
 """
 import math
 
+import cv2
 import numpy as np
 
 from arena_game.arena_check import label
-from arena_game.game_rules import COLORS
+from arena_game.game_rules import (
+    COLORS, NEUTRAL_ZONES, PRIMARY, SIDES, ZONES, multiplier_text,
+    zone_name)
 from arena_game.token_zones import (
-    CYAN, GRAY, MAGENTA, PANEL_WIDTH, RED, TOKEN_BGR, VIEW_HEIGHT, WHITE)
+    CYAN, GRAY, PANEL_WIDTH, RED, SIDE_BGR, TOKEN_BGR, VIEW_HEIGHT, WHITE)
 
 KEYS_HINT = 'l re-lock   s save   q quit'
 COLOR_KEYS = {ord(color[0].lower()): color for color in COLORS}
-# Where each team's base is in the camera view on the NUC.
-CORNER_NAMES = {1: 'bottom right', 2: 'top right', 3: 'top left',
-                4: 'bottom left'}
+ZONE_KEYS = {ord(zone[-1]): zone for zone in NEUTRAL_ZONES}  # 1 is N1
+PROMPTS = {
+    'high_value': 'press your HIGH VALUE color',
+    'minus_two': 'press your -2x neutral zone',
+    'plus_one': 'press your +1x neutral zone',
+}
 
 
 def key_command(key, phase):
     """Return the GameFlow command for a key, or None."""
     if key == ord('n'):
-        return {'cmd': 'roles'}
-    if key in COLOR_KEYS:
+        return {'cmd': 'selections'}
+    if phase == 'selections' and key in COLOR_KEYS:
         return {'cmd': 'pick', 'color': COLOR_KEYS[key]}
+    if phase == 'selections' and key in ZONE_KEYS:
+        return {'cmd': 'pick', 'zone': ZONE_KEYS[key]}
     if key == ord(' '):
-        return {'cmd': 'start' if phase == 'ready' else 'skip_roles'}
+        return {'cmd': 'start' if phase == 'ready' else 'skip_selections'}
     if key == ord('e'):
         return {'cmd': 'end'}
-    if key == ord('x'):
-        return {'cmd': 'ignore'}
-    if ord('0') <= key <= ord('9'):
-        team = key - ord('0')
-        if phase == 'playing':
-            return {'cmd': 'credit', 'team': team}
-        return {'cmd': 'toggle_team', 'team': team}
+    if ord('0') <= key <= ord('9') and phase == 'between':
+        return {'cmd': 'toggle_team', 'team': key - ord('0')}
     return None
 
 
-def points(value):
-    """Format points, which guesses can make fractional, as 6 or 1.8."""
-    value = round(value, 1)
-    return f'{value:g}' if value else '0'
+def label_right(image, text, right, y, color=WHITE, scale=0.6):
+    """Draw text that ends at x = right, to line up numbers."""
+    width = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)[0][0]
+    label(image, text, (right - width, y), color, scale)
 
 
-def signed(value):
-    value = round(value, 1)
-    return f'{value:+g}' if value else '+0'
+def match_title(state):
+    if state['rounds'] > 1:
+        return f'Round {state["round"]} of {state["rounds"]}'
+    return 'Match'
 
 
-def outcome_text(outcome):
-    guesser, target = outcome['guesser'], outcome['target']
-    color, result = outcome['color'], outcome['result']
-    if result == 'regular':
-        return (f'Team {guesser} guessed Team {target} {color}: '
-                'regular, no change')
-    return (f'Team {guesser} guessed Team {target} {color}: '
-            f'{result}, Team {guesser} {signed(outcome["moved"])}')
+def team_text(state, side):
+    team = state['sides'].get(side)
+    return f'Team {team}' if team is not None else 'open'
 
 
 def draw_panel(state):
     panel = np.full((VIEW_HEIGHT, PANEL_WIDTH, 3), 30, np.uint8)
     if state is None:
         label(panel, 'Waiting for the game node', (20, 40), GRAY, 0.8)
-    elif state['phase'] == 'roles':
-        draw_roles(panel, state)
+    elif state['phase'] == 'selections':
+        draw_selections(panel, state)
     elif state['phase'] == 'playing':
-        draw_round(panel, state)
+        draw_match(panel, state)
     else:
         draw_between(panel, state)
     return panel
 
 
-def draw_roles(panel, state):
-    team, role = state['entering']['team'], state['entering']['role']
-    label(panel, f'Round {state["round"]}: secret roles', (20, 40), WHITE,
+def draw_selections(panel, state):
+    side, pick = state['entering']['side'], state['entering']['pick']
+    label(panel, f'{match_title(state)}: secret picks', (20, 40), WHITE,
           0.9)
-    label(panel, f'Team {team}', (20, 115), WHITE, 1.4)
-    label(panel, f'press your {role.upper()} color', (20, 165), CYAN, 1.0)
-    for column, color in enumerate(COLORS):
-        label(panel, color[0], (40 + 80 * column, 240), TOKEN_BGR[color], 1.6)
-    label(panel, state['message'], (20, 290), RED, 0.65)
-    label(panel, 'Everyone else, look away', (20, 340), GRAY, 0.7)
-    done = [f'Team {t}' for t in state['roles_done']]
-    label(panel, 'Roles set: ' + (', '.join(done) or 'none yet'), (20, 390),
+    label(panel, f'{side}: {team_text(state, side)}', (20, 115),
+          SIDE_BGR[side], 1.4)
+    label(panel, PROMPTS[pick], (20, 165), CYAN, 0.9)
+    if pick == 'high_value':
+        for column, color in enumerate(COLORS):
+            label(panel, color[0], (40 + 80 * column, 245),
+                  TOKEN_BGR[color], 1.6)
+        hint = 'It scores 2 points to every other color\'s 1'
+    else:
+        for column, zone in enumerate(NEUTRAL_ZONES):
+            label(panel, zone, (40 + 130 * column, 245), WHITE, 1.6)
+        hint = 'Keys 1, 2 and 3. The camera view shows each zone'
+        if pick == 'plus_one':
+            label(panel, 'The zone you leave out scores 0x', (20, 315),
+                  GRAY, 0.6)
+    label(panel, hint, (20, 285), GRAY, 0.6)
+    label(panel, state['message'], (20, 350), RED, 0.65)
+    label(panel, 'Everyone else, look away', (20, 400), GRAY, 0.7)
+    done = [f'{s} ({team_text(state, s)})' for s in state['selections_done']]
+    label(panel, 'Picks in: ' + (', '.join(done) or 'none yet'), (20, 450),
           WHITE, 0.65)
-    label(panel, 'n starts the roles over   space skips the rest',
+    label(panel, 'n starts the picks over   space skips the rest',
           (20, 770), GRAY, 0.55)
 
 
-def draw_round(panel, state):
+def draw_sides(panel, state, y, scale=0.7):
+    """List who plays Blue, Red and Helper."""
+    for row, side in enumerate(SIDES):
+        team = state['sides'].get(side)
+        label(panel, side, (40, y + 36 * row), SIDE_BGR[side], scale)
+        label(panel, team_text(state, side), (200, y + 36 * row),
+              WHITE if team is not None else GRAY, scale)
+
+
+def draw_counts(panel, zones, y):
+    """Draw how many tokens of each color are in each zone."""
+    for column, color in enumerate(COLORS):
+        label(panel, color[0], (190 + 62 * column, y), TOKEN_BGR[color], 0.7)
+    for row, zone in enumerate(ZONES):
+        y_row = y + 36 * (row + 1)
+        label(panel, zone_name(zone), (20, y_row), WHITE, 0.7)
+        for column, color in enumerate(COLORS):
+            count = zones[zone][color]
+            label(panel, str(count), (190 + 62 * column, y_row),
+                  TOKEN_BGR[color] if count else GRAY, 0.7)
+
+
+def draw_match(panel, state):
     left = math.ceil(state['time_left'])
-    label(panel, f'Round {state["round"]} of {state["rounds"]}', (20, 40),
-          WHITE, 0.9)
+    label(panel, match_title(state), (20, 40), WHITE, 0.9)
     label(panel, f'{left // 60}:{left % 60:02d}', (20, 125),
           RED if left <= 10 else WHITE, 2.2)
-    y = 185
-    for team in state['teams']:
-        label(panel, f'Team {team}', (20, y), WHITE, 0.7)
-        for column, color in enumerate(COLORS):
-            count = state['bases'][str(team)][color]
-            label(panel, f'{color[0]} {count}', (150 + 62 * column, y),
-                  TOKEN_BGR[color] if count else GRAY, 0.7)
-        y += 34
-    y += 25
-    waiting = state['waiting']
-    if waiting:
-        label(panel, f'{waiting[0]["color"]} token in Team '
-              f'{waiting[0]["team"]} guess zone', (20, y), MAGENTA, 0.8)
-        label(panel, 'Which team guessed? Press its number, x ignores',
-              (20, y + 36), MAGENTA, 0.7)
-        if len(waiting) > 1:
-            label(panel, f'{len(waiting) - 1} more waiting', (20, y + 68),
-                  GRAY, 0.6)
-    y += 115
-    label(panel, 'Guesses this round', (20, y), WHITE, 0.7)
-    for row, guess in enumerate(state['guesses'][-8:]):
-        label(panel, f'Team {guess["guesser"]} on Team {guess["target"]} '
-              f'with {guess["color"]}', (20, y + 32 + 26 * row), WHITE, 0.6)
-    label(panel, 'e ends the round early', (20, 770), GRAY, 0.55)
+    draw_sides(panel, state, 185)
+    label(panel, 'Tokens', (20, 330), WHITE, 0.7)
+    draw_counts(panel, state['zones'], 330)
+    label(panel, 'Points stay hidden until the match ends', (20, 560),
+          GRAY, 0.6)
+    label(panel, 'e ends the match early', (20, 770), GRAY, 0.55)
 
 
 def draw_between(panel, state):
     if state['phase'] == 'over':
-        title, hint = 'Game over', 'n starts a new game'
+        title = 'Match over' if state['rounds'] == 1 else 'Game over'
+        hint = 'n starts the next match'
     elif state['phase'] == 'ready':
-        title = f'Round {state["round"]} of {state["rounds"]}'
-        hint = 'Roles are in. Space starts the round'
+        title = match_title(state)
+        hint = 'Picks are in. Space starts the match'
     else:
-        title = f'Round {state["round"]} of {state["rounds"]}'
-        hint = 'n enters the secret roles'
+        title = match_title(state)
+        hint = 'n enters the secret picks'
     label(panel, title, (20, 40), WHITE, 0.9)
     label(panel, hint, (20, 80), CYAN, 0.7)
-    in_bases = sum(sum(state['bases'][str(team)].values())
-                   for team in state['teams'])
-    if in_bases and state['phase'] != 'over':
-        label(panel, f'{in_bases} tokens still in bases, clear them before '
-              'starting', (20, 112), RED, 0.6)
+    in_zones = sum(sum(counts.values()) for counts in state['zones'].values())
+    if in_zones and state['phase'] != 'over':
+        label(panel, f'{in_zones} tokens in bases or zones, clear them '
+              'before starting', (20, 112), RED, 0.6)
+    label(panel, state['message'], (20, 140), RED, 0.6)
 
     if state['choosing_teams']:
-        draw_team_choice(panel, state)
-        return
+        label(panel, 'Who is playing?', (20, 185), WHITE, 0.75)
+        draw_sides(panel, state, 225)
+        label(panel, 'Press OPTIONS on a controller to join,', (20, 365),
+              CYAN, 0.65)
+        label(panel, 'or press a team number here to add or remove it',
+              (20, 395), CYAN, 0.65)
+        label(panel, 'Teams take Blue, then Red, then Helper', (20, 435),
+              GRAY, 0.6)
+    elif state['results']:
+        draw_results(panel, state)
+    else:
+        draw_sides(panel, state, 185)
 
+
+def draw_results(panel, state):
     results = state['results']
-    totals = state['totals']
-    label(panel, 'Totals', (20, 160), WHITE, 0.75)
-    leader = max(totals.values())
-    for row, team in enumerate(state['teams']):
-        total = totals[str(team)]
-        color = CYAN if results and total == leader else WHITE
-        label(panel, f'Team {team}   {points(total)}', (40, 195 + 30 * row),
-              color, 0.7)
+    rounds = state['rounds']
+    title = 'Scores' if rounds == 1 else f'Round {results["round"]} scores'
+    label(panel, title, (20, 170), WHITE, 0.75)
+    for row, side in enumerate(SIDES):
+        y = 210 + 40 * row
+        label(panel, side, (40, y), SIDE_BGR[side], 0.9)
+        label(panel, team_text(state, side), (200, y), WHITE, 0.9)
+        label_right(panel, str(results['scores'][side]), 560, y, WHITE, 0.9)
+    label(panel, 'Helper scores the lower of Blue and Red', (40, 320), GRAY,
+          0.55)
 
-    if not results:
-        return
-    y = 345
-    label(panel, f'Round {results["round"]} results', (20, y), WHITE, 0.75)
-    for team in state['teams']:
-        roles = results['roles'].get(str(team), {})
-        base = results['base'][str(team)]
-        swing = results['swing'][str(team)]
-        label(panel, f'Team {team}: base {points(base)}, guesses '
-              f'{signed(swing)}, round {points(base + swing)}', (20, y + 32),
-              WHITE, 0.6)
-        label(panel, f'star {roles.get("star", "-")}, '
-              f'decoy {roles.get("decoy", "-")}', (60, y + 56), GRAY, 0.55)
-        y += 56
-    for outcome in results['outcomes'][:7]:
-        label(panel, outcome_text(outcome), (20, y + 40), WHITE, 0.5)
-        y += 24
+    # Where the points came from, as in the worked example in the rules.
+    y = 370
+    label(panel, 'Tokens', (160, y), GRAY, 0.55)
+    label_right(panel, 'Blue', 480, y, SIDE_BGR['Blue'], 0.6)
+    label_right(panel, 'Red', 570, y, SIDE_BGR['Red'], 0.6)
+    for zone in ZONES:
+        y += 30
+        label(panel, zone_name(zone), (20, y), WHITE, 0.6)
+        x = 160
+        for color in COLORS:
+            count = results['counts'][zone][color]
+            if count:
+                label(panel, f'{color[0]}{count}', (x, y), TOKEN_BGR[color],
+                      0.6)
+                x += 55
+        for side, right in zip(PRIMARY, (480, 570)):
+            label_right(panel, str(results['points'][side][zone]), right, y)
 
+    y += 45
+    for side in PRIMARY:
+        picks = results['selections'].get(side)
+        if picks:
+            zones = '  '.join(f'{zone} {multiplier_text(m)}'
+                              for zone, m in picks['zones'].items())
+            text = f'{side}: High Value {picks["high_value"]}   {zones}'
+        else:
+            text = f'{side}: no picks'
+        label(panel, text, (20, y), GRAY, 0.55)
+        y += 28
 
-def draw_team_choice(panel, state):
-    label(panel, 'Who is playing?', (20, 160), WHITE, 0.75)
-    corners = state['corners']
-    for row, corner in enumerate(sorted(CORNER_NAMES)):
-        team = corners.get(str(corner))
-        text = f'Team {team}' if team is not None else 'open'
-        label(panel, f'{CORNER_NAMES[corner]} corner', (40, 200 + 36 * row),
-              WHITE if team is not None else GRAY, 0.7)
-        label(panel, text, (330, 200 + 36 * row),
-              CYAN if team is not None else GRAY, 0.7)
-    label(panel, 'Press OPTIONS on a controller to join,', (20, 370), CYAN,
-          0.65)
-    label(panel, 'or press a team number here to add or remove it',
-          (20, 400), CYAN, 0.65)
-    label(panel, 'The first two teams to join play opposite corners',
-          (20, 440), GRAY, 0.6)
+    if rounds > 1:
+        totals = '   '.join(f'{side} {state["totals"][side]}'
+                            for side in SIDES)
+        label(panel, f'Totals   {totals}', (20, y + 30), WHITE, 0.65)

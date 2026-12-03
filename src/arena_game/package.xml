@@ -3,7 +3,7 @@
 <package format="3">
   <name>arena_game</name>
   <version>0.0.0</version>
-  <description>The star and decoy token game on the ROBOGAME arena</description>
+  <description>The token game on the ROBOGAME arena, with bases, neutral zones and a Helper team</description>
   <maintainer email="gmucradl@todo.todo">gmucradl</maintainer>
   <license>Apache-2.0</license>
 

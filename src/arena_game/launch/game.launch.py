@@ -1,11 +1,12 @@
 """Start the token game: the vision, game and scoreboard nodes.
 
     ros2 launch arena_game game.launch.py
-    ros2 launch arena_game game.launch.py teams:=3,6 rounds:=1 round_seconds:=60
+    ros2 launch arena_game game.launch.py teams:=1,2,3 round_seconds:=300
 
 Teams join by pressing OPTIONS on their controller, with the robots'
 controllers running (robot_control.launch.py in arena_perception), or are
-listed in teams. Closing the scoreboard window stops all three nodes.
+listed in teams. The first team in plays Blue, the second Red and the third
+Helper. Closing the scoreboard window stops all three nodes.
 """
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, Shutdown
@@ -30,18 +31,19 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "teams",
             default_value="",
-            description="Teams to start with, numbered like their robots, "
-                        "such as 3,6; others join from their controllers"
+            description="Teams to start with as Blue, Red and Helper, in "
+                        "that order and numbered like their robots, such as "
+                        "1,2,3; others join from their controllers"
         ),
         DeclareLaunchArgument(
             "rounds",
-            default_value="3",
-            description="Rounds in a game"
+            default_value="1",
+            description="Rounds in a match"
         ),
         DeclareLaunchArgument(
             "round_seconds",
-            default_value="180",
-            description="Length of each round in seconds"
+            default_value="330",
+            description="Length of a match in seconds, 330 being 5:30"
         ),
         Node(
             package="arena_game",

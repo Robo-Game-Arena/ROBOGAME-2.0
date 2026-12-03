@@ -28,10 +28,14 @@ def main():
     parser = argparse.ArgumentParser(
         description='Run the token game in one program, without ROS.')
     parser.add_argument('--teams', default='',
-                        help='teams playing, numbered like their robots, '
-                             'such as 3,6; more can be added on the panel')
-    parser.add_argument('--rounds', type=int, default=ROUNDS)
-    parser.add_argument('--round-seconds', type=int, default=ROUND_SECONDS)
+                        help='teams playing Blue, Red and Helper, in that '
+                             'order and numbered like their robots, such as '
+                             '1,2,3; teams can also be added on the panel')
+    parser.add_argument('--rounds', type=int, default=ROUNDS,
+                        help=f'rounds in a match (default {ROUNDS})')
+    parser.add_argument('--round-seconds', type=int, default=ROUND_SECONDS,
+                        help='length of a match in seconds '
+                             f'(default {ROUND_SECONDS})')
     parser.add_argument('--device', type=int, default=0,
                         help='camera index (default 0, /dev/video0)')
     args = parser.parse_args()
@@ -41,7 +45,6 @@ def main():
     zones.keys_hint = KEYS_HINT
     teams = [int(team) for team in args.teams.split(',') if team.strip()]
     flow = GameFlow(args.rounds, args.round_seconds, teams, log=zones.log)
-    zones.listeners.append(flow.on_zone_change)
     window = 'Robogame'
     cv2.namedWindow(window)
     fps = 0.0
@@ -62,11 +65,11 @@ def main():
                 zones.lock(frame)
             else:
                 placed = zones.update(frame, now)
-            flow.set_bases(zones.counts('base'))
+            flow.set_zones(zones.counts())
             flow.tick(now)
             state = flow.state(now)
-            zones.names = {int(corner): f'T{team}'
-                           for corner, team in state['corners'].items()}
+            zones.names = {side: f'T{team}'
+                           for side, team in state['sides'].items()}
             shown = cv2.hconcat([zones.draw_view(frame, placed, fps),
                                  draw_panel(state)])
             if now < quit_until:

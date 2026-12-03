@@ -3,21 +3,20 @@
 The work is done by TokenZones in token_zones.py; this node only publishes
 what it finds. Topics carry JSON in std_msgs/String unless noted.
 
-Zones are named by their corner, 1 to 4; the game node knows which team
-plays from each corner.
+Zones are named as in game_rules.py: "Blue" and "Red" for the two bases,
+and "N1", "N2" and "N3" for the neutral zones.
 
 Publishes:
     /arena/tokens           every token seen in the latest frame: color,
-                            x_cm and y_cm, and its zone and corner if it is
-                            in a base or guess zone
-    /arena/zone_counts      the tokens counted in each base and guess zone,
-                            by corner, after the half second hold
+                            x_cm and y_cm, and the zone it is in, or null
+    /arena/zone_counts      the tokens counted in each zone after the half
+                            second hold, as {zone: {color: count}}
     /arena/zone_events      one message each time a zone's count changes
     /arena/view/compressed  the camera view with zones and tokens drawn on,
                             as a JPEG sensor_msgs/CompressedImage
 Subscribes:
     /arena/command          {"cmd": "lock"} locks the arena again
-    /game/state             to label each corner's zones with its team
+    /game/state             to label each base with its team
 """
 import json
 import time
@@ -76,14 +75,12 @@ class VisionNode(Node):
             self.zones.unlock()
 
     def on_game_state(self, msg):
-        corners = json.loads(msg.data).get('corners', {})
-        self.zones.names = {int(corner): f'T{team}'
-                            for corner, team in corners.items()}
+        sides = json.loads(msg.data).get('sides', {})
+        self.zones.names = {side: f'T{team}' for side, team in sides.items()}
 
-    def on_zone_change(self, zone, corner, color, old_count, new_count):
+    def on_zone_change(self, zone, color, old_count, new_count):
         self.publish_json(self.events_pub, {
-            'zone': zone, 'corner': corner, 'color': color,
-            'old': old_count, 'new': new_count})
+            'zone': zone, 'color': color, 'old': old_count, 'new': new_count})
 
     def step(self):
         ok, frame = self.camera.read()
@@ -102,18 +99,14 @@ class VisionNode(Node):
             tokens = []
             for color, x, y, _ in placed:
                 point = self.zones.to_arena([(x, y)])[0]
-                zone = self.zones.zone_of(point)
                 tokens.append({
                     'color': color,
                     'x_cm': round(float(point[0]), 1),
                     'y_cm': round(float(point[1]), 1),
-                    'zone': zone[0] if zone else None,
-                    'corner': zone[1] if zone else None,
+                    'zone': self.zones.zone_of(point),
                 })
             self.publish_json(self.tokens_pub, tokens)
-            self.publish_json(self.counts_pub, {
-                'base': self.zones.counts('base'),
-                'guess': self.zones.counts('guess')})
+            self.publish_json(self.counts_pub, self.zones.counts())
 
         view = self.zones.draw_view(frame, placed, self.fps)
         image = CompressedImage()

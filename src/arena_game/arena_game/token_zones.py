@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Find the colored tokens on the arena, and the base or guess zone each is in.
+"""Find the colored tokens on the arena, and the base or neutral zone of each.
 
-Each team owns a corner. The black quarter circle in that corner is the
-team's base, and the small tag in the same quadrant marks its guess zone, as
-in the old game: Team 1's guess zone is tag 4, Team 2's tag 5, Team 3's tag 6
-and Team 4's tag 7. The arena locks as soon as all four corner tags are in
-view, and from then on red, green, blue and yellow tokens are found by color
-in every frame.
+Blue's and Red's bases are the black quarter circles in two diagonally
+opposite corners, each with a tag lying square in its corner, and each
+neutral zone is a tag plate on the arena: BASE_TAGS and NEUTRAL_TAGS below
+say which tags. Tags in the other two corners, CORNER_TAGS, square up the
+arena. The arena locks as soon as both base tags are in view, the neutral
+zones are taken from their tags as it locks, and from then on red, green,
+blue and yellow tokens are found by color in every frame.
 
 A token counts as arrived in a zone once it has stayed there for half a
 second, and as gone once it has been missing for two seconds, so a robot
-driving over a base does not register as tokens leaving it. Every change is
+driving over a zone does not register as tokens leaving it. Every change is
 listed in the window and printed here.
 
 Run on its own, it shows the tokens without any game:
@@ -29,39 +30,81 @@ import cv2
 import numpy as np
 
 from arena_game.arena_check import (
-    label, largest_tags, make_detector, open_camera, stray_corners)
+    arena_outline, fix_corners, label, largest_tags, make_detector,
+    open_camera, square_enough, stray_corners)
+from arena_game.game_rules import (
+    COLORS, NEUTRAL_ZONES, PRIMARY, ZONES, zone_name)
 
+# The arena layout. After setting up the field, check the tag IDs with
+#     ros2 run arena_game arena_check
+# and change these two to match.
+#
+# The tag in each team's base. The bases are in diagonally opposite corners
+# of the arena, each tag lying square in its corner, turned any way round.
+# The camera finds the whole arena from these two tags, so print them the
+# same size, and keep any spare copies out of view.
+BASE_TAGS = {'Blue': 4, 'Red': 0}
+# The tag that marks each neutral zone: the 3D printed plates.
+NEUTRAL_TAGS = {'N1': 1, 'N2': 2, 'N3': 3}
+# Tags for the arena's other two corners, the ones without a base: each
+# lies square in its corner, cut close like the base tags. The camera's
+# wide-angle lens bends the arena's sides in view, so those corners, worked
+# out from the base tags alone, can be several centimetres out; a tag in
+# the corner fixes that. Either corner can go without one, and a zone
+# plate pushed into a corner counts as well.
+CORNER_TAGS = (5, 6, 3)
+# Each side of the arena, between the corners the base tags sit in.
 ARENA_CM = 112.0
-CORNER_IDS = (3, 2, 1, 0)  # Corner tags at (0, 0), (L, 0), (L, L), (0, L)
 
-# Each base corner in arena centimetres, numbered 1 to 4. As in the old game,
-# corner 1 has tag 0, corner 2 tag 1, corner 3 tag 2 and corner 4 tag 3. In
-# this file a "team" is a corner's number; the game gives each corner to a
-# team numbered like its robot.
-BASE_CORNERS = {
-    1: (0.0, ARENA_CM),
-    2: (ARENA_CM, ARENA_CM),
-    3: (ARENA_CM, 0.0),
-    4: (0.0, 0.0),
-}
-GUESS_TAG_TEAMS = {4: 1, 5: 2, 6: 3, 7: 4}  # Guess zone tag ID to its team
-# Where the guess zone tags were on 2026-10-15, for any not in view at lock.
-GUESS_DEFAULTS = {1: (32, 80), 2: (80, 80), 3: (80, 32), 4: (32, 31)}
+
+def check_layout():
+    """Explain what is wrong if BASE_TAGS or NEUTRAL_TAGS cannot work."""
+    bases = list(BASE_TAGS.values())
+    zones = list(NEUTRAL_TAGS.values())
+    if sorted(BASE_TAGS) != sorted(PRIMARY) or len(set(bases)) != 2:
+        raise ValueError('BASE_TAGS in token_zones.py needs a different '
+                         'tag for Blue and for Red')
+    if (sorted(NEUTRAL_TAGS) != sorted(NEUTRAL_ZONES)
+            or len(set(zones)) != len(zones) or set(zones) & set(bases)):
+        raise ValueError('NEUTRAL_TAGS in token_zones.py needs a different '
+                         'tag for each of N1, N2 and N3, none of them a '
+                         'base tag')
+    if set(CORNER_TAGS) & set(bases):
+        raise ValueError('CORNER_TAGS in token_zones.py cannot include a '
+                         'base tag')
+
+
+check_layout()
+BASE_IDS = (BASE_TAGS['Blue'], BASE_TAGS['Red'])
+# Blue's corner of the arena is (0, 0) in arena centimetres, Red's opposite.
+BASE_CORNERS = {'Blue': (0.0, 0.0), 'Red': (ARENA_CM, ARENA_CM)}
+ARENA_POINTS = np.float32(
+    [[0, 0], [ARENA_CM, 0], [ARENA_CM, ARENA_CM], [0, ARENA_CM]])
+ZONE_OF_TAG = {tag: zone for zone, tag in NEUTRAL_TAGS.items()}
 
 BASE_RADIUS_CM = 22  # The black quarter circles are 20.5 cm, plus half a token
-# About the guess zone tag itself, a 7.4 cm square, so a token only counts as
-# a guess when it is put on the tag, not when it is pushed past nearby.
-GUESS_RADIUS_CM = 5
-EDGE_CM = 3  # Also look for tokens this far outside the corner tags
+# The detector finds the black square of a tag25h9 tag, 7 of the 9 cells
+# across the printed tag. A neutral zone takes in the white border as well,
+# so a token is in the zone once its middle is on the printed tag.
+ZONE_SCALE = 9 / 7
+# How far each corner tag reaches into its corner, as a multiple of its
+# black square: a zone plate to the edge of its white border, a tag cut
+# close only to its black square.
+CORNER_SCALES = {tag: ZONE_SCALE if tag in ZONE_OF_TAG else 1.0
+                 for tag in CORNER_TAGS}
+EDGE_CM = 3  # Also look for tokens this far outside the arena
 
 ARRIVE_S = 0.5
 LEAVE_S = 2.0
-LOCK_S = 1.0  # How long all four corner tags must stay in view to lock
+LOCK_S = 1.0  # How long both base tags must stay in view to lock
 
 # Hue, saturation and value ranges for each token color, from the old game's
 # token_calibration.json with these changes:
-# - Yellow's saturation floor is 30, not 60. The camera exposes the white
-#   board brightly, which washes the yellow tokens out.
+# - Green's and yellow's saturation floors are 22, not 30 and 60. The
+#   camera exposes the white board brightly, which washes these two out:
+#   on 2026-12-02 a green token read saturation 27 to 45 and was missed at
+#   30. Below about 15, colored fringes along the tag edges pass for green
+#   tokens.
 # - Blue's saturation and value floors are 60 and 80, not 15 and 12, which
 #   let the dark parts of the tags through.
 # - Red's low hues stop at 10, not 20, and yellow's start at 21, not 16, to
@@ -71,9 +114,9 @@ LOCK_S = 1.0  # How long all four corner tags must stay in view to lock
 #   camera's color noise on the black bases made phantom tokens there.
 TOKEN_HSV = {
     'Red': [((0, 30, 80), (10, 255, 255)), ((160, 30, 80), (179, 255, 255))],
-    'Green': [((38, 30, 80), (92, 255, 255))],
+    'Green': [((38, 22, 80), (92, 255, 255))],
     'Blue': [((85, 60, 80), (143, 255, 255))],
-    'Yellow': [((21, 30, 80), (38, 255, 255))],
+    'Yellow': [((21, 22, 80), (38, 255, 255))],
 }
 # Token shape limits, in camera pixels at 1600x1200, where a token's radius
 # is about 11 px. A token is a filled, nearly round blob.
@@ -98,6 +141,11 @@ TOKEN_BGR = {
     'Green': (80, 220, 80),
     'Blue': (255, 140, 40),
     'Yellow': (0, 230, 255),
+}
+SIDE_BGR = {
+    'Blue': (255, 140, 40),
+    'Red': (60, 60, 255),
+    'Helper': (120, 220, 120),
 }
 
 
@@ -145,25 +193,28 @@ def find_tokens(frame, mask, roi):
 
 
 class TokenZones:
-    """Locks the arena, then counts the tokens in each base and guess zone."""
+    """Locks the arena, then counts the tokens in each base and zone."""
 
     def __init__(self):
         self.detect_tags = make_detector()
         self.homography = None  # Camera pixels to arena centimetres
         self.inverse = None
-        self.guess_centers = {}
-        self.missing = list(CORNER_IDS)
-        self.stray = []  # Corner IDs only seen on a tag too small for one
-        self.corners_since = None  # When all four corners came into view
-        self.confirmed = defaultdict(int)  # (zone, team, color) to a count
-        self.pending = {}  # (zone, team, color) to (count, seen since)
+        # Neutral zone to its outline in arena centimetres. A zone keeps
+        # its outline when the arena locks again with its tag covered.
+        self.neutral = {}
+        self.missing = list(BASE_IDS)
+        self.stray = []  # Base tag IDs only seen on a tag too small for one
+        self.skewed = False  # Whether the base tags make no square arena
+        self.corner_ids = []  # The corner tags the arena was squared up by
+        self.corners_since = None  # When both base tags came into view
+        self.confirmed = defaultdict(int)  # (zone, color) to a count
+        self.pending = {}  # (zone, color) to (count, seen since)
         self.events = deque(maxlen=MAX_EVENTS)
         self.started = time.time()
-        # Called as listener(zone, team, color, old_count, new_count).
+        # Called as listener(zone, color, old_count, new_count).
         self.listeners = []
         self.keys_hint = 'space re-lock   s save   q quit'
-        # Corner to the name its zones are labelled with. None labels every
-        # corner by its number; otherwise corners left out are greyed.
+        # Base to the team label drawn beside it, such as {'Blue': 'T6'}.
         self.names = None
 
     def to_arena(self, points):
@@ -180,10 +231,14 @@ class TokenZones:
         self.homography = None
         self.corners_since = None
 
-    def lock(self, frame):
-        """Lock the arena once all four corner tags have stayed in view.
+    def missing_zones(self):
+        """Neutral zones whose tags have not been seen yet."""
+        return [zone for zone in NEUTRAL_ZONES if zone not in self.neutral]
 
-        Waiting a moment keeps it from locking onto a corner tag that is
+    def lock(self, frame):
+        """Lock the arena once both base tags have stayed in view.
+
+        Waiting a moment keeps it from locking onto a base tag that is
         still being put down.
         """
         corners, ids = self.detect_tags(
@@ -191,10 +246,16 @@ class TokenZones:
         tags = []
         if ids is not None:
             tags = [(int(i), c[0]) for c, i in zip(corners, ids.flatten())]
-        corner_tags = largest_tags(tags, CORNER_IDS)
-        self.missing = [i for i in CORNER_IDS if i not in corner_tags]
-        self.stray = [] if self.missing else stray_corners(corner_tags)
-        if self.missing or self.stray:
+        base_tags = largest_tags(tags, BASE_IDS)
+        self.missing = [i for i in BASE_IDS if i not in base_tags]
+        self.stray = [] if self.missing else stray_corners(base_tags)
+        outline = None
+        if not self.missing and not self.stray:
+            outline = arena_outline(*(base_tags[i] for i in BASE_IDS))
+            outline, self.corner_ids = fix_corners(outline, tags,
+                                                   CORNER_SCALES)
+        self.skewed = outline is not None and not square_enough(outline)
+        if outline is None or self.skewed:
             self.corners_since = None
             return
         if self.corners_since is None:
@@ -203,27 +264,9 @@ class TokenZones:
             return
 
         length = ARENA_CM
-        self.homography = cv2.getPerspectiveTransform(
-            np.float32([corner_tags[i][0] for i in CORNER_IDS]),
-            np.float32([[0, 0], [length, 0], [length, length], [0, length]]))
+        self.homography = cv2.getPerspectiveTransform(outline, ARENA_POINTS)
         self.inverse = np.linalg.inv(self.homography)
-
-        # A guess zone tag counts only on the arena, and if its ID is seen
-        # twice, as when the old corner tag 4 lies about, the smaller one.
-        self.guess_centers = {
-            team: np.float32(center)
-            for team, center in GUESS_DEFAULTS.items()}
-        sizes = {}
-        for tag_id, points in tags:
-            team = GUESS_TAG_TEAMS.get(tag_id)
-            center = self.to_arena(points).mean(axis=0)
-            size = cv2.contourArea(points)
-            on_arena = all(0 <= v <= length for v in center)
-            if team is None or not on_arena or size > sizes.get(team, size):
-                continue
-            sizes[team] = size
-            self.guess_centers[team] = center
-        from_tags = list(sizes)
+        self.find_neutral_zones(tags)
 
         # Only look for tokens on the arena, to skip things around it.
         edge = EDGE_CM
@@ -238,18 +281,52 @@ class TokenZones:
         self.mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
         cv2.fillPoly(self.mask, [np.int32(outline - (x0, y0))], 255)
 
-        defaults = sorted(set(GUESS_DEFAULTS) - set(from_tags))
-        note = f', default spot for teams {defaults}' if defaults else ''
-        self.log(f'Arena locked, guess zones from tags{note}')
+        if len(self.corner_ids) == 2:
+            corners = 'all four corners from tags'
+        else:
+            guessed = 2 - len(self.corner_ids)
+            corners = (f'{guessed} corner(s) without a corner tag, '
+                       'so a few cm out')
+        missing = self.missing_zones()
+        if missing:
+            unseen = ', '.join(f'{zone} (tag {NEUTRAL_TAGS[zone]})'
+                               for zone in missing)
+            self.log(f'Arena locked ({corners}), but no tag seen for '
+                     f'{unseen}: uncover it and lock again')
+        else:
+            self.log(f'Arena locked ({corners}), with all three neutral '
+                     'zones')
+
+    def find_neutral_zones(self, tags):
+        """Take each neutral zone from its tag, if the tag is on the arena.
+
+        If a zone's tag is on the arena twice, the larger copy is taken.
+        """
+        sizes = {}
+        for tag_id, points in tags:
+            zone = ZONE_OF_TAG.get(tag_id)
+            if zone is None:
+                continue
+            square = self.to_arena(points)
+            center = square.mean(axis=0)
+            size = cv2.contourArea(square)
+            on_arena = all(0 <= v <= ARENA_CM for v in center)
+            if not on_arena or size <= sizes.get(zone, 0):
+                continue
+            sizes[zone] = size
+            self.neutral[zone] = np.float32(
+                center + ZONE_SCALE * (square - center))
 
     def zone_of(self, point):
-        """Return ('base' or 'guess', team) for a point in centimetres."""
-        for team, corner in BASE_CORNERS.items():
+        """Return the zone a point in centimetres is in, or None."""
+        for side, corner in BASE_CORNERS.items():
             if np.hypot(*(point - corner)) <= BASE_RADIUS_CM:
-                return 'base', team
-        for team, center in self.guess_centers.items():
-            if np.hypot(*(point - center)) <= GUESS_RADIUS_CM:
-                return 'guess', team
+                return side
+        for zone, outline in self.neutral.items():
+            inside = cv2.pointPolygonTest(
+                outline, (float(point[0]), float(point[1])), False)
+            if inside >= 0:
+                return zone
         return None
 
     def update(self, frame, now):
@@ -260,7 +337,7 @@ class TokenZones:
             zone = self.zone_of(self.to_arena([(x, y)])[0])
             placed.append((color, x, y, radius))
             if zone is not None:
-                seen[zone + (color,)] += 1
+                seen[(zone, color)] += 1
         for key in set(self.confirmed) | set(seen):
             self.settle(key, seen.get(key, 0), now)
         return placed
@@ -280,16 +357,11 @@ class TokenZones:
         self.confirmed[key] = count
         del self.pending[key]
 
-        zone, team, color = key
-        if zone == 'base':
-            change = count - current
-            self.log(f'Team {team} base: {change:+d} {color}, now {count}')
-        elif count > current:
-            self.log(f'Team {team} guess zone: {color} token arrived')
-        else:
-            self.log(f'Team {team} guess zone: {color} token left')
+        zone, color = key
+        self.log(f'{zone_name(zone)}: {count - current:+d} {color}, '
+                 f'now {count}')
         for listener in self.listeners:
-            listener(zone, team, color, current, count)
+            listener(zone, color, current, count)
 
     def log(self, text):
         elapsed = int(time.time() - self.started)
@@ -297,11 +369,11 @@ class TokenZones:
         self.events.appendleft(line)
         print(line, flush=True)
 
-    def counts(self, zone):
-        """Return {team: {color: count}} for 'base' or 'guess' zones."""
-        return {team: {color: self.confirmed.get((zone, team, color), 0)
-                       for color in TOKEN_BGR}
-                for team in BASE_CORNERS}
+    def counts(self):
+        """Return {zone: {color: count}} for each base and neutral zone."""
+        return {zone: {color: self.confirmed.get((zone, color), 0)
+                       for color in COLORS}
+                for zone in ZONES}
 
     def draw(self, frame, placed, fps):
         """Return the camera view beside the token counts in each zone."""
@@ -314,11 +386,13 @@ class TokenZones:
         view = cv2.resize(frame, None, fx=s, fy=s,
                           interpolation=cv2.INTER_AREA)
 
-        names = self.names
-        if names is None:
-            names = {team: f'T{team}' for team in BASE_CORNERS}
+        names = self.names or {}
         if self.homography is not None:
-            for team, (cx, cy) in BASE_CORNERS.items():
+            # The arena found from the base tags: its other two corners
+            # should land on the board's corners.
+            cv2.polylines(view, [np.int32(self.to_camera(ARENA_POINTS) * s)],
+                          True, GRAY, 1)
+            for side, (cx, cy) in BASE_CORNERS.items():
                 # Unit steps from this corner into the arena.
                 sx = 1 if cx == 0 else -1
                 sy = 1 if cy == 0 else -1
@@ -327,23 +401,22 @@ class TokenZones:
                        for a in np.linspace(0, np.pi / 2, 20)]
                 outline = self.to_camera([(cx, cy)] + arc) * s
                 cv2.polylines(view, [np.int32(outline)], True,
-                              CYAN if team in names else GRAY, 2)
-                # Label the base just outside its corner, clear of the
-                # guess zone labels.
+                              SIDE_BGR[side], 2)
+                # Label the base just outside its corner, kept in the view.
+                text = f'{side} base'
+                if side in names:
+                    text += f' {names[side]}'
+                width = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX,
+                                        0.6, 2)[0][0]
                 x, y = self.to_camera([(cx - sx * 6, cy - sy * 6)])[0] * s
-                if team in names:
-                    label(view, f'{names[team]} base', (x - 35, y + 5), CYAN)
-            for team, center in self.guess_centers.items():
-                circle = [center + GUESS_RADIUS_CM * np.float32(
-                    [np.cos(a), np.sin(a)])
-                    for a in np.linspace(0, 2 * np.pi, 36, endpoint=False)]
-                outline = self.to_camera(circle) * s
-                cv2.polylines(view, [np.int32(outline)], True,
-                              MAGENTA if team in names else GRAY, 2)
-                if team in names:
-                    label(view, f'{names[team]} guess',
-                          (outline[:, 0].mean() - 40,
-                           outline[:, 1].min() - 8), MAGENTA)
+                x = min(max(x - 35, 5), view.shape[1] - width - 5)
+                y = min(max(y + 5, 20), VIEW_HEIGHT - 10)
+                label(view, text, (x, y), SIDE_BGR[side])
+            for zone, outline in self.neutral.items():
+                outline = self.to_camera(outline) * s
+                cv2.polylines(view, [np.int32(outline)], True, CYAN, 2)
+                label(view, zone, (outline[:, 0].mean() - 15,
+                                   outline[:, 1].min() - 8), CYAN)
 
         for color, x, y, radius in placed:
             center = (int(x * s), int(y * s))
@@ -352,37 +425,43 @@ class TokenZones:
             cv2.circle(view, center, ring, TOKEN_BGR[color], 2)
 
         if self.homography is None and self.missing:
-            status = (f'Looking for corner tags, missing {self.missing}', RED)
+            status = [(f'Looking for base tags, missing {self.missing}',
+                       RED)]
         elif self.homography is None and self.stray:
             ids = ', '.join(str(i) for i in self.stray)
-            status = (f'Tag {ids} too small for a corner: spare copy in view?',
-                      RED)
+            status = [(f'Tag {ids} too small for a base tag: spare copy in '
+                       'view?', RED)]
+        elif self.homography is None and self.skewed:
+            status = [('Base tags make no square arena: are they in '
+                       'opposite corners?', RED)]
         elif self.homography is None:
-            status = ('All corner tags found, locking', CYAN)
+            status = [('Both base tags found, locking', CYAN)]
         else:
-            status = (f'Arena locked   {len(placed)} tokens', CYAN)
-        lines = [(f'{fps:4.1f} fps', WHITE), status, (self.keys_hint, WHITE)]
+            status = [(f'Arena locked   {len(placed)} tokens', CYAN)]
+            missing = self.missing_zones()
+            if missing:
+                unseen = ', '.join(f'{zone} (tag {NEUTRAL_TAGS[zone]})'
+                                   for zone in missing)
+                status.append((f'No tag seen for {unseen}: uncover it, '
+                               're-lock', RED))
+        lines = [(f'{fps:4.1f} fps', WHITE)] + status
+        lines.append((self.keys_hint, WHITE))
+        top = VIEW_HEIGHT - 20 - 28 * (len(lines) - 1)
         for row, (text, color) in enumerate(lines):
-            label(view, text, (10, VIEW_HEIGHT - 76 + 28 * row), color, 0.7)
+            label(view, text, (10, top + 28 * row), color, 0.7)
         return view
 
     def draw_panel(self):
         panel = np.full((VIEW_HEIGHT, PANEL_WIDTH, 3), 30, np.uint8)
         label(panel, 'Tokens in zones', (20, 40), WHITE, 0.9)
         y = 95
-        for team in BASE_CORNERS:
-            label(panel, f'Team {team}', (20, y), WHITE, 0.75)
-            label(panel, 'base', (130, y), GRAY)
-            for column, color in enumerate(TOKEN_BGR):
-                count = self.confirmed.get(('base', team, color), 0)
+        for zone in ZONES:
+            label(panel, zone_name(zone), (20, y), WHITE, 0.75)
+            for column, color in enumerate(COLORS):
+                count = self.confirmed.get((zone, color), 0)
                 label(panel, f'{color[0]} {count}', (190 + 62 * column, y),
                       TOKEN_BGR[color] if count else GRAY, 0.75)
-            guesses = [color for color in TOKEN_BGR
-                       for _ in range(self.confirmed.get(
-                           ('guess', team, color), 0))]
-            label(panel, 'guess  ' + (', '.join(guesses) or '-'),
-                  (130, y + 32), MAGENTA if guesses else GRAY)
-            y += 80
+            y += 45
         label(panel, 'Changes', (20, y + 10), WHITE, 0.75)
         for row, line in enumerate(self.events):
             label(panel, line, (20, y + 45 + 26 * row), WHITE, 0.55)
@@ -391,7 +470,7 @@ class TokenZones:
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Track the tokens in the arena bases and guess zones.')
+        description='Track the tokens in the arena bases and neutral zones.')
     parser.add_argument('--device', type=int, default=0,
                         help='camera index (default 0, /dev/video0)')
     args = parser.parse_args()

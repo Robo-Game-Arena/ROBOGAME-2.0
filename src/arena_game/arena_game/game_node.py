@@ -1,21 +1,22 @@
-"""ROS 2 node that runs the token game: rounds, secret roles, guesses, scores.
+"""ROS 2 node that runs the token game: teams, secret picks and scores.
 
-The rules are in game_rules.py and the round flow in game_flow.py; this
+The rules are in game_rules.py and the match flow in game_flow.py; this
 node only connects them to topics. Topics carry JSON in std_msgs/String.
 
 Subscribes:
-    /arena/zone_counts  the tokens in each base, from the vision node
-    /arena/zone_events  tokens arriving in guess zones, from the vision node
+    /arena/zone_counts  the tokens in each base and neutral zone, from the
+                        vision node
     /game/command       commands such as {"cmd": "start"}, listed in
                         game_flow.py, from the scoreboard node or anyone
     /robot_N/joy        each robot's controller, from robot_control.launch.py
-                        in arena_perception; pressing OPTIONS before the
-                        first round joins Team N to the game
+                        in arena_perception; pressing OPTIONS before a match
+                        joins Team N to it, as Blue, then Red, then Helper
 Publishes:
     /game/state         the whole game, ten times a second
 
-Parameters: rounds (default 3), round_seconds (default 180), teams to
-start with, such as "3,6" (default none), and join_button, the controller
+Parameters: round_seconds, the length of a match (default 330, 5:30),
+rounds in a match (default 1), teams to start with in the order Blue, Red,
+Helper, such as "1,2,3" (default none), and join_button, the controller
 button that joins (default 9, OPTIONS on a PS4 controller).
 """
 import json
@@ -49,17 +50,18 @@ class GameNode(Node):
         self.create_subscription(
             String, '/arena/zone_counts', self.on_zone_counts, 10)
         self.create_subscription(
-            String, '/arena/zone_events', self.on_zone_event, 10)
-        self.create_subscription(
             String, '/game/command', self.on_command, 10)
         for robot in range(MAX_TEAM + 1):
             self.create_subscription(
                 Joy, f'/robot_{robot}/joy',
                 lambda msg, robot=robot: self.on_joy(robot, msg), 10)
         self.create_timer(0.1, self.step)
+        length = f'{round_seconds // 60}:{round_seconds % 60:02d}'
+        per_match = f'{rounds} rounds' if rounds != 1 else '1 round'
         self.get_logger().info(
-            f'Game ready: {rounds} rounds of {round_seconds} s. Teams join '
-            'by pressing OPTIONS on their controller')
+            f'Game ready: {per_match} of {length} a match. Teams join by '
+            'pressing OPTIONS on their controller: Blue, then Red, then '
+            'Helper')
 
     def on_joy(self, robot, msg):
         held = (self.join_button < len(msg.buttons)
@@ -70,14 +72,7 @@ class GameNode(Node):
         self.join_held[robot] = held
 
     def on_zone_counts(self, msg):
-        bases = json.loads(msg.data)['base']
-        self.flow.set_bases(
-            {int(corner): counts for corner, counts in bases.items()})
-
-    def on_zone_event(self, msg):
-        event = json.loads(msg.data)
-        self.flow.on_zone_change(event['zone'], event['corner'],
-                                 event['color'], event['old'], event['new'])
+        self.flow.set_zones(json.loads(msg.data))
 
     def on_command(self, msg):
         try:

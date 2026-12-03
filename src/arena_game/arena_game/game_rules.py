@@ -1,134 +1,153 @@
-"""Rules of the star and decoy token game, with no camera or screen code.
+"""Rules of the token game, with no camera or screen code.
 
-These are the old game's rules. Before each round, every team secretly makes
-one token color its star (5 points), one its decoy (1 point) and the other
-two regular (3 points). Teams score by delivering tokens of any color to
-their own base, each token valued by the team's own roles. A team guesses an
-opponent's star by putting a token of that color in the opponent's guess
-zone. Only its first guess at each opponent in a round counts, and guesses
-settle when the round ends:
+These are the rules of the December 3 final game. A match has three teams.
+Blue and Red are the primary teams, each with a base in one of two
+diagonally opposite corners. The Helper team has no base, may move tokens
+anywhere for either team, and is never told the primary teams' picks.
 
-- the target's star: the guesser takes 60% of the target's points in it
-- the target's decoy: the guesser gives 60% of its own points in that color
-  to the target
-- a regular color: nothing moves
+After inspecting the arena, Blue and Red each secretly pick:
 
-This file only keeps the score. Whatever runs the game tells it the roles,
-the guesses and the tokens in each base, and reads the results back. Here
-that is game_flow.py, which runs the rounds for both the ROS 2 game node
-and the standalone game.
+- the neutral zone where tokens score -2x for them, the zone where they
+  score +1x, and so the third zone, where they score 0x
+- their High Value Token color, with a core value of 2; every other color
+  has a core value of 1
+
+When the match ends, every token scores for each primary team by where it
+lies, valued with that team's own picks:
+
+- in the team's own base: twice its core value, so 2, or 4 if High Value
+- in a neutral zone: its core value times the team's multiplier there
+- in the opponent's base, or anywhere else: nothing
+
+So the same tokens in a neutral zone can score differently for Blue and
+Red. The Helper team scores the lower of the Blue and Red scores.
+
+This file only keeps the score. Whatever runs the game tells it the picks
+and the tokens in each zone, and reads the results back. Here that is
+game_flow.py, which runs the matches for both the ROS 2 game node and the
+standalone game.
 """
 
 COLORS = ('Red', 'Green', 'Blue', 'Yellow')
-TEAMS = (1, 2, 3, 4)
-ROUNDS = 3
-ROUND_SECONDS = 180
+BLUE, RED, HELPER = 'Blue', 'Red', 'Helper'
+PRIMARY = (BLUE, RED)  # The teams with a base and secret picks
+SIDES = PRIMARY + (HELPER,)
+NEUTRAL_ZONES = ('N1', 'N2', 'N3')
+ZONES = PRIMARY + NEUTRAL_ZONES  # Where tokens score; bases go by team
+ROUNDS = 1  # A match is one round
+ROUND_SECONDS = 330  # 5:30
 
-STAR, DECOY, REGULAR = 'star', 'decoy', 'regular'
-VALUES = {STAR: 5, REGULAR: 3, DECOY: 1}
-TRANSFER = 0.6  # Share of the points that a settled guess moves
+HIGH_VALUE, ORDINARY = 2, 1  # Core values of a token
+BASE_MULTIPLIER = 2  # In the team's own base; the opponent's base gives 0
+MINUS_TWO, PLUS_ONE, NO_SCORE = -2, 1, 0  # Neutral zone multipliers
+
+
+def zone_name(zone):
+    """Name a zone for people, as 'Blue base' or 'N2'."""
+    return f'{zone} base' if zone in PRIMARY else zone
+
+
+def multiplier_text(multiplier):
+    """Write a multiplier as -2x, +1x or 0x."""
+    return f'{multiplier:+d}x' if multiplier else '0x'
 
 
 class GameRules:
-    """The roles, guesses and scores of one game.
+    """The picks and scores of one match."""
 
-    teams lists the teams playing, which can be any of the four corners.
-    """
-
-    def __init__(self, rounds=ROUNDS, round_seconds=ROUND_SECONDS,
-                 teams=TEAMS):
+    def __init__(self, rounds=ROUNDS, round_seconds=ROUND_SECONDS):
         self.rounds = rounds
         self.round_seconds = round_seconds
-        self.teams = tuple(teams)
         self.round = 1  # The round being set up or played
         self.playing = False
         self.ends_at = None
-        self.totals = {team: 0.0 for team in self.teams}
-        self.roles = {}  # Team to {STAR: color, DECOY: color}
-        self.guesses = {}  # (guesser, target) to color, this round
+        self.totals = {side: 0 for side in SIDES}
+        # Blue and Red to {'high_value': color, 'zones': {zone: multiplier}}
+        self.selections = {}
         self.results = []  # One entry per finished round
 
     @property
     def over(self):
         return len(self.results) >= self.rounds
 
-    def clear_roles(self):
-        self.roles = {}
+    def clear_selections(self):
+        self.selections = {}
 
-    def set_roles(self, team, star, decoy):
-        """Set a team's secret roles. Its other two colors are regular."""
-        if star == decoy:
-            raise ValueError('The decoy must differ from the star')
-        self.roles[team] = {STAR: star, DECOY: decoy}
+    def set_selections(self, side, high_value, minus_two, plus_one):
+        """Set a primary team's secret picks. Its third zone scores 0x."""
+        if side not in PRIMARY:
+            raise ValueError(f'{side} makes no picks')
+        if high_value not in COLORS:
+            raise ValueError(f'{high_value} is not a token color')
+        if minus_two not in NEUTRAL_ZONES or plus_one not in NEUTRAL_ZONES:
+            raise ValueError('Pick neutral zones N1, N2 or N3')
+        if minus_two == plus_one:
+            raise ValueError('The +1x zone must differ from the -2x zone')
+        zones = {zone: NO_SCORE for zone in NEUTRAL_ZONES}
+        zones[minus_two] = MINUS_TWO
+        zones[plus_one] = PLUS_ONE
+        self.selections[side] = {'high_value': high_value, 'zones': zones}
 
-    def value(self, team, color):
-        """Points for one token of this color in this team's base."""
-        roles = self.roles.get(team, {})
-        for role in (STAR, DECOY):
-            if roles.get(role) == color:
-                return VALUES[role]
-        return VALUES[REGULAR]
+    def core_value(self, side, color):
+        """A token's core value for a primary team: 2 if High Value, else 1."""
+        picked = self.selections.get(side, {}).get('high_value')
+        return HIGH_VALUE if color == picked else ORDINARY
+
+    def multiplier(self, side, zone):
+        """What a primary team multiplies core values by in a zone.
+
+        A team that made no picks scores only its base.
+        """
+        if zone in PRIMARY:
+            return BASE_MULTIPLIER if zone == side else 0
+        zones = self.selections.get(side, {}).get('zones', {})
+        return zones.get(zone, NO_SCORE)
 
     def start_round(self, now):
-        self.guesses = {}
         self.playing = True
         self.ends_at = now + self.round_seconds
 
     def time_left(self, now):
         return max(0.0, self.ends_at - now) if self.playing else 0.0
 
-    def guess(self, guesser, target, color):
-        """Record a guess. Return why it does not count, or None if it does."""
-        for team in (guesser, target):
-            if team not in self.teams:
-                return f'Team {team} is not playing'
-        if guesser == target:
-            return f'Team {guesser} cannot guess its own zone'
-        if (guesser, target) in self.guesses:
-            return f'Team {guesser} already guessed Team {target} this round'
-        self.guesses[(guesser, target)] = color
-        return None
+    def score(self, counts):
+        """Score the tokens in each zone, without ending the round.
 
-    def end_round(self, base_counts):
-        """Score the round and settle its guesses.
-
-        base_counts maps each team to {color: tokens of it in the team's
-        base} when the round ends. Returns the round's results, which are
-        also kept in self.results.
+        counts maps each zone to {color: tokens of it there}; tokens
+        anywhere else score nothing. Returns each primary team's points in
+        each zone, and every team's score.
         """
-        def count(team, color):
-            return base_counts.get(team, {}).get(color, 0)
+        points = {
+            side: {zone: self.multiplier(side, zone) * sum(
+                counts.get(zone, {}).get(color, 0)
+                * self.core_value(side, color) for color in COLORS)
+                for zone in ZONES}
+            for side in PRIMARY}
+        scores = {side: sum(points[side].values()) for side in PRIMARY}
+        scores[HELPER] = min(scores[BLUE], scores[RED])
+        return points, scores
 
-        base = {team: sum(count(team, color) * self.value(team, color)
-                          for color in COLORS)
-                for team in self.teams}
+    def end_round(self, counts):
+        """Score the round from the tokens in each zone when it ends.
 
-        # `moved` is what the guesser gains, and negative when it loses.
-        swing = {team: 0.0 for team in self.teams}
-        outcomes = []
-        for (guesser, target), color in self.guesses.items():
-            target_roles = self.roles.get(target, {})
-            if target_roles.get(STAR) == color:
-                moved = TRANSFER * count(target, color) * VALUES[STAR]
-                result = STAR
-            elif target_roles.get(DECOY) == color:
-                moved = -TRANSFER * (count(guesser, color)
-                                     * self.value(guesser, color))
-                result = DECOY
-            else:
-                moved, result = 0.0, REGULAR
-            swing[guesser] += moved
-            swing[target] -= moved
-            outcomes.append((guesser, target, color, result, moved))
-
-        for team in self.teams:
-            self.totals[team] += base[team] + swing[team]
-        results = {'round': self.round, 'base': base, 'swing': swing,
-                   'roles': self.roles, 'outcomes': outcomes}
+        Returns the round's results, which are also kept in self.results.
+        """
+        points, scores = self.score(counts)
+        for side in SIDES:
+            self.totals[side] += scores[side]
+        results = {
+            'round': self.round,
+            'counts': {zone: {color: counts.get(zone, {}).get(color, 0)
+                              for color in COLORS}
+                       for zone in ZONES},
+            'points': points,
+            'scores': scores,
+            'selections': self.selections,
+        }
         self.results.append(results)
 
         self.playing = False
-        self.roles = {}
+        self.selections = {}
         if not self.over:
             self.round += 1
         return results

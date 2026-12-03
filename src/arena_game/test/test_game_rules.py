@@ -1,80 +1,99 @@
 """Checks of the game rules, which need no camera.
 
-    python3 -m pytest src/arena_game/test
+    cd ~/ROBOGAME-2.0/src/arena_game && python3 -m pytest test
 """
 import pytest
 
 from arena_game.game_rules import GameRules
 
 
-def test_each_team_values_tokens_by_its_own_roles():
+def test_the_fully_worked_example_from_the_rules():
     rules = GameRules()
-    rules.set_roles(1, star='Red', decoy='Blue')
-    rules.set_roles(2, star='Blue', decoy='Red')
-    bases = {1: {'Red': 1, 'Blue': 1, 'Green': 1},
-             2: {'Red': 1, 'Blue': 1, 'Green': 1}}
-    results = rules.end_round(bases)
-    assert results['base'][1] == 5 + 1 + 3
-    assert results['base'][2] == 1 + 5 + 3
+    rules.set_selections('Blue', high_value='Green', minus_two='N2',
+                         plus_one='N1')
+    rules.set_selections('Red', high_value='Red', minus_two='N1',
+                         plus_one='N2')
+    # Where all 16 tokens lie when the match ends; four are loose.
+    counts = {
+        'Blue': {'Green': 2, 'Yellow': 1},
+        'Red': {'Red': 2},
+        'N1': {'Red': 1, 'Blue': 1},
+        'N2': {'Green': 1, 'Yellow': 1},
+        'N3': {'Red': 1, 'Blue': 1, 'Green': 1},
+    }
+    points, scores = rules.score(counts)
+    assert points['Blue'] == {'Blue': 10, 'Red': 0, 'N1': 2, 'N2': -6,
+                              'N3': 0}
+    assert points['Red'] == {'Blue': 0, 'Red': 8, 'N1': -6, 'N2': 2,
+                             'N3': 0}
+    assert scores == {'Blue': 6, 'Red': 4, 'Helper': 4}
 
 
-def test_guessing_the_star_takes_60_percent_of_its_points():
+def test_the_example_team_score_from_the_slides():
+    # High Value Blue, with tokens in every kind of place.
     rules = GameRules()
-    rules.set_roles(2, star='Yellow', decoy='Green')
-    assert rules.guess(1, 2, 'Yellow') is None
-    results = rules.end_round({2: {'Yellow': 2}})
-    assert results['swing'][1] == pytest.approx(6)
-    assert results['swing'][2] == pytest.approx(-6)
-    assert rules.totals[2] == pytest.approx(4)
+    rules.set_selections('Blue', high_value='Blue', minus_two='N2',
+                         plus_one='N1')
+    points, scores = rules.score({
+        'Blue': {'Red': 1, 'Blue': 1},    # 1 x 2 + 1 x 4
+        'N1': {'Green': 2, 'Blue': 1},    # 2 x 1 + 1 x 2
+        'N2': {'Yellow': 1, 'Blue': 1},   # 1 x -2 + 1 x -4
+        'N3': {'Red': 1, 'Blue': 1},      # 0x
+        'Red': {'Green': 1, 'Blue': 1},   # The opponent's base
+    })
+    assert points['Blue'] == {'Blue': 6, 'N1': 4, 'N2': -6, 'N3': 0,
+                              'Red': 0}
+    assert scores['Blue'] == 4
 
 
-def test_guessing_the_decoy_gives_60_percent_of_your_own_points():
+def test_high_value_tokens_score_4_in_your_own_base():
     rules = GameRules()
-    rules.set_roles(1, star='Red', decoy='Blue')
-    rules.set_roles(3, star='Blue', decoy='Red')
-    rules.guess(3, 1, 'Blue')
-    results = rules.end_round({3: {'Blue': 1}})
-    assert results['swing'][3] == pytest.approx(-3)
-    assert results['swing'][1] == pytest.approx(3)
+    rules.set_selections('Red', high_value='Yellow', minus_two='N1',
+                         plus_one='N2')
+    points, _ = rules.score({'Red': {'Yellow': 1, 'Green': 1}})
+    assert points['Red']['Red'] == 4 + 2
 
 
-def test_guessing_a_regular_color_moves_nothing():
+def test_the_helper_scores_the_lower_primary_score_even_below_zero():
     rules = GameRules()
-    rules.set_roles(2, star='Yellow', decoy='Green')
-    rules.guess(1, 2, 'Red')
-    results = rules.end_round({1: {'Red': 2}, 2: {'Red': 2}})
-    assert results['swing'] == {1: 0, 2: 0, 3: 0, 4: 0}
+    rules.set_selections('Blue', high_value='Red', minus_two='N1',
+                         plus_one='N2')
+    _, scores = rules.score({'Blue': {'Green': 6}, 'Red': {'Green': 4}})
+    assert scores == {'Blue': 12, 'Red': 8, 'Helper': 8}
+    _, scores = rules.score({'N1': {'Green': 3}})
+    assert scores == {'Blue': -6, 'Red': 0, 'Helper': -6}
+    _, scores = rules.score({'Blue': {'Green': 2}, 'Red': {'Yellow': 2}})
+    assert scores == {'Blue': 4, 'Red': 4, 'Helper': 4}
 
 
-def test_only_the_first_guess_at_each_opponent_counts():
+def test_a_team_without_picks_scores_only_its_base():
     rules = GameRules()
-    assert rules.guess(1, 2, 'Red') is None
-    assert rules.guess(1, 2, 'Blue') is not None
-    assert rules.guess(1, 1, 'Blue') is not None
-    assert rules.guess(1, 3, 'Blue') is None
-    assert rules.guesses == {(1, 2): 'Red', (1, 3): 'Blue'}
+    points, _ = rules.score({'Red': {'Blue': 1}, 'N1': {'Red': 2},
+                             'N2': {'Red': 1}, 'N3': {'Red': 1}})
+    assert points['Red'] == {'Blue': 0, 'Red': 2, 'N1': 0, 'N2': 0, 'N3': 0}
 
 
-def test_a_two_team_game_leaves_the_other_corners_out():
-    rules = GameRules(teams=(1, 3))
-    rules.set_roles(1, star='Red', decoy='Blue')
-    assert rules.guess(1, 2, 'Red') is not None
-    assert rules.guess(3, 1, 'Red') is None
-    results = rules.end_round({1: {'Red': 1}, 2: {'Red': 5}})
-    assert set(results['base']) == {1, 3}
-    assert rules.totals == {1: pytest.approx(2), 3: pytest.approx(3)}
-
-
-def test_star_and_decoy_must_differ():
+def test_picks_must_be_valid():
+    rules = GameRules()
     with pytest.raises(ValueError):
-        GameRules().set_roles(1, star='Red', decoy='Red')
+        rules.set_selections('Blue', high_value='Red', minus_two='N1',
+                             plus_one='N1')
+    with pytest.raises(ValueError):
+        rules.set_selections('Helper', high_value='Red', minus_two='N1',
+                             plus_one='N2')
+    with pytest.raises(ValueError):
+        rules.set_selections('Blue', high_value='Pink', minus_two='N1',
+                             plus_one='N2')
+    assert rules.selections == {}
 
 
-def test_roles_are_chosen_again_each_round_and_the_game_ends():
+def test_picks_are_made_again_each_round_and_the_game_ends():
     rules = GameRules(rounds=2)
-    rules.set_roles(1, star='Red', decoy='Blue')
-    rules.end_round({1: {'Red': 1}})
-    assert rules.roles == {} and rules.round == 2 and not rules.over
-    rules.end_round({1: {'Red': 1}})
+    rules.set_selections('Blue', high_value='Red', minus_two='N1',
+                         plus_one='N2')
+    results = rules.end_round({'Blue': {'Red': 1}})
+    assert results['scores']['Blue'] == 4
+    assert rules.selections == {} and rules.round == 2 and not rules.over
+    rules.end_round({'Blue': {'Red': 1}})
     assert rules.over
-    assert rules.totals[1] == 5 + 3
+    assert rules.totals['Blue'] == 4 + 2

@@ -1,93 +1,94 @@
-"""Round flow of the token game: teams, phases, secret roles and guesses.
+"""Match flow of the token game: teams, phases and secret picks.
 
 GameFlow sits between whatever drives the game and the rules in
-game_rules.py. It takes commands, such as starting a round or crediting a
-guess, and describes the game as a dictionary of plain values that a screen
+game_rules.py. It takes commands, such as starting a match or picking a
+color, and describes the game as a dictionary of plain values that a screen
 can draw and a ROS 2 node can send as JSON. It knows nothing of cameras,
 windows or ROS, so the same flow runs the ROS 2 game node and the
 standalone game.
 
 Teams are numbered like their robots and controllers, so Team 6 drives
-robot 6. The arena has four corners, numbered 1 to 4 as in token_zones.py,
-and each team that joins takes the next free corner in CORNER_ORDER.
+robot 6. A match has three teams: the first to join plays Blue, the second
+Red and the third Helper. The camera reports the tokens in each base and
+neutral zone, named as in game_rules.py.
 
 A command is a dictionary with a 'cmd' key, and is ignored unless it fits
 the current phase:
 
-    {'cmd': 'join', 'team': 6}         a team joins, before round 1
-    {'cmd': 'toggle_team', 'team': 6}  a team joins or leaves, before round 1
-    {'cmd': 'roles'}                   teams enter their secret roles in turn
-    {'cmd': 'pick', 'color': 'Red'}    the entering team's star, then decoy
-    {'cmd': 'skip_roles'}              the teams left play every color regular
-    {'cmd': 'start'}                   start the round once the roles are in
-    {'cmd': 'credit', 'team': 6}       credit the waiting guess to a team
-    {'cmd': 'ignore'}                  drop the waiting guess
-    {'cmd': 'end'}                     end the round early
+    {'cmd': 'join', 'team': 6}         a team joins, before the match
+    {'cmd': 'toggle_team', 'team': 6}  a team joins or leaves, before the match
+    {'cmd': 'selections'}              Blue, then Red, enter their secret
+                                       picks; after a match, this starts
+                                       the next one, with no teams yet
+    {'cmd': 'pick', 'color': 'Red'}    the entering team's High Value color
+    {'cmd': 'pick', 'zone': 'N2'}      its -2x zone, then its +1x zone
+    {'cmd': 'skip_selections'}         the teams left play with no picks
+    {'cmd': 'start'}                   start the match once the picks are in
+    {'cmd': 'end'}                     end the match early
 """
-from collections import deque
+from arena_game.game_rules import (
+    COLORS, NEUTRAL_ZONES, PRIMARY, SIDES, ZONES, GameRules,
+    multiplier_text, zone_name)
 
-from arena_game.game_rules import COLORS, DECOY, STAR, GameRules
-
-# Corners in the order joining teams take them. Corners 1 and 3 face each
-# other across the board, so the first two teams to join play opposite.
-CORNER_ORDER = (1, 3, 2, 4)
 MAX_TEAM = 9  # Teams 0 to 9, numbered like their robots
+# What each primary team enters, in order. The zone it leaves out is 0x.
+PICKS = ('high_value', 'minus_two', 'plus_one')
 
 
 class GameFlow:
-    """Runs the rounds of one game from commands and zone changes."""
+    """Runs the matches of the game from commands and zone counts."""
 
     def __init__(self, rounds, round_seconds, teams=(), log=print):
         self.rounds = rounds
         self.round_seconds = round_seconds
         self.log = log
-        self.corners = {}  # Corner to the team playing from it
+        self.sides = {}  # Blue, Red and Helper to the team playing each
         for team in teams:
             self.join(team)
         self.new_game()
 
     @property
     def teams(self):
-        return sorted(self.corners.values())
+        return [self.sides[side] for side in SIDES if side in self.sides]
 
     def new_game(self):
-        self.rules = GameRules(self.rounds, self.round_seconds, self.teams)
-        # Tokens in each team's base, kept up to date from the camera.
-        self.bases = {team: {color: 0 for color in COLORS}
-                      for team in self.teams}
-        self.phase = 'between'  # between, roles, ready, playing or over
-        self.entering = []  # Teams still to enter their roles
-        self.star = None  # Star picked by the team entering its roles
+        self.rules = GameRules(self.rounds, self.round_seconds)
+        # Tokens in each base and neutral zone, kept up to date from the
+        # camera.
+        self.zones = {zone: {color: 0 for color in COLORS} for zone in ZONES}
+        self.phase = 'between'  # between, selections, ready, playing, over
+        self.entering = []  # Primary teams still to enter their picks
+        self.picks = {}  # What the entering team has picked so far
         self.message = ''
-        self.waiting = deque()  # (target, color) guesses not yet credited
 
     @property
     def choosing_teams(self):
-        """Teams can join or leave until the first round of a game."""
+        """Teams can join or leave until a match starts."""
         return self.phase == 'between' and not self.rules.results
 
     def join(self, team):
-        """Give a team the next free corner, if it can join."""
-        if not 0 <= team <= MAX_TEAM or team in self.corners.values():
+        """Give a team the next free side, if it can join."""
+        if not 0 <= team <= MAX_TEAM or team in self.sides.values():
             return
-        free = [corner for corner in CORNER_ORDER if corner not in self.corners]
+        free = [side for side in SIDES if side not in self.sides]
         if not free:
-            self.log(f'Team {team} cannot join: all four corners are taken')
+            self.log(f'Team {team} cannot join: Blue, Red and Helper '
+                     'are taken')
             return
-        self.corners[free[0]] = team
-        self.log(f'Team {team} joined, playing from corner {free[0]}')
+        self.sides[free[0]] = team
+        self.log(f'Team {team} joined as {free[0]}')
 
     def leave(self, team):
-        for corner, other in list(self.corners.items()):
+        for side, other in list(self.sides.items()):
             if other == team:
-                del self.corners[corner]
+                del self.sides[side]
                 self.log(f'Team {team} left')
 
-    def set_bases(self, counts):
-        """Take {corner: {color: count}} for the tokens in each base."""
-        self.bases = {team: {color: int(counts.get(corner, {}).get(color, 0))
+    def set_zones(self, counts):
+        """Take {zone: {color: count}} for the tokens in each zone."""
+        self.zones = {zone: {color: int(counts.get(zone, {}).get(color, 0))
                              for color in COLORS}
-                      for corner, team in self.corners.items()}
+                      for zone in ZONES}
 
     def command(self, command, now):
         name = command.get('cmd')
@@ -100,50 +101,58 @@ class GameFlow:
                 self.leave(team)
             else:
                 self.join(team)
-            self.new_game()
-        elif name == 'roles' and self.phase == 'over':
-            # Back to choosing the teams for a new game.
-            self.new_game()
-        elif name == 'roles' and self.phase != 'playing' and self.teams:
-            self.rules.clear_roles()
-            self.entering = list(self.teams)
-            self.star = None
             self.message = ''
-            self.phase = 'roles'
-        elif name == 'pick' and self.phase == 'roles':
-            if command.get('color') in COLORS:
-                self.pick(command['color'])
-        elif name == 'skip_roles' and self.phase == 'roles':
+        elif name == 'selections' and self.phase == 'over':
+            # The next match, which its own teams join.
+            self.sides = {}
+            self.new_game()
+        elif name == 'selections' and self.phase != 'playing':
+            entering = [side for side in PRIMARY if side in self.sides]
+            if not entering:
+                self.message = 'Blue and Red need teams first'
+                return
+            self.rules.clear_selections()
+            self.entering = entering
+            self.picks = {}
+            self.message = ''
+            self.phase = 'selections'
+        elif name == 'pick' and self.phase == 'selections':
+            self.pick(command)
+        elif name == 'skip_selections' and self.phase == 'selections':
             self.entering = []
+            self.picks = {}
             self.phase = 'ready'
         elif name == 'start' and self.phase == 'ready':
-            self.waiting.clear()
             self.rules.start_round(now)
             self.phase = 'playing'
             self.log(f'Round {self.rules.round} started')
         elif name == 'end' and self.phase == 'playing':
             self.end_round()
-        elif name == 'credit' and self.phase == 'playing' and self.waiting:
-            self.credit(team)
-        elif name == 'ignore' and self.phase == 'playing' and self.waiting:
-            target, color = self.waiting.popleft()
-            self.log(f'Ignored {color} in Team {target} guess zone')
 
-    def pick(self, color):
-        """Take a team's star, then its decoy."""
-        if self.star is None:
-            self.star = color
-            return
-        team = self.entering[0]
-        try:
-            self.rules.set_roles(team, self.star, color)
-        except ValueError as error:
-            self.message = str(error)
-            return
-        self.log(f'Team {team} roles set')
-        self.entering.pop(0)
-        self.star = None
+    def pick(self, command):
+        """Take the entering team's High Value color, then its zones."""
+        step = PICKS[len(self.picks)]
+        if step == 'high_value':
+            choice = command.get('color')
+            if choice not in COLORS:
+                return
+        else:
+            choice = command.get('zone')
+            if choice not in NEUTRAL_ZONES:
+                return
+            if step == 'plus_one' and choice == self.picks['minus_two']:
+                self.message = 'Pick a different zone for +1x than for -2x'
+                return
+        self.picks[step] = choice
         self.message = ''
+        if len(self.picks) < len(PICKS):
+            return
+
+        side = self.entering[0]
+        self.rules.set_selections(side, **self.picks)
+        self.log(f'Team {self.sides[side]} ({side}) picks set')
+        self.entering.pop(0)
+        self.picks = {}
         if not self.entering:
             self.phase = 'ready'
 
@@ -151,71 +160,53 @@ class GameFlow:
         if self.phase == 'playing' and self.rules.time_left(now) <= 0:
             self.end_round()
 
-    def on_zone_change(self, zone, corner, color, old_count, new_count):
-        """A token arriving in a guess zone during a round is a guess."""
-        target = self.corners.get(corner)
-        if (self.phase == 'playing' and zone == 'guess'
-                and new_count > old_count and target is not None):
-            self.waiting.append((target, color))
-
-    def credit(self, guesser):
-        target, color = self.waiting.popleft()
-        problem = self.rules.guess(guesser, target, color)
-        if problem:
-            self.log(f'{problem}, ignored')
-        else:
-            self.log(f'Guess: Team {guesser} on Team {target} with {color}')
-
     def end_round(self):
-        results = self.rules.end_round(self.bases)
-        self.waiting.clear()
+        results = self.rules.end_round(self.zones)
         self.phase = 'over' if self.rules.over else 'between'
         self.log(f'Round {results["round"]} results')
-        for team in self.rules.teams:
-            roles = results['roles'].get(team, {})
-            self.log(f'  Team {team}: star {roles.get(STAR, "-")}, '
-                     f'decoy {roles.get(DECOY, "-")}; '
-                     f'base {results["base"][team]:g}, '
-                     f'guesses {results["swing"][team]:+.1f}, '
-                     f'total {self.rules.totals[team]:.1f}')
+        for side in SIDES:
+            line = (f'  {side}, Team {self.sides.get(side, "-")}: '
+                    f'{results["scores"][side]} points')
+            picks = results['selections'].get(side)
+            if picks:
+                zones = ', '.join(f'{zone} {multiplier_text(m)}'
+                                  for zone, m in picks['zones'].items())
+                line += f'; High Value {picks["high_value"]}, {zones}'
+            self.log(line)
+        for zone in ZONES:
+            tokens = ', '.join(f'{count} {color}' for color, count
+                               in results['counts'][zone].items() if count)
+            self.log(f'  {zone_name(zone)}: {tokens or "no tokens"}')
 
     def state(self, now):
-        """Describe the game in plain values, with numbers as dictionary
-        keys written as text, the way it reads after a trip through JSON."""
+        """Describe the game in plain values that survive a trip through
+        JSON. Teams' picks appear only in the results of a finished round,
+        so the state can be shown on screen while a match is played."""
         rules = self.rules
         entering = None
-        if self.phase == 'roles' and self.entering:
-            entering = {'team': self.entering[0],
-                        'role': STAR if self.star is None else DECOY}
+        if self.phase == 'selections' and self.entering:
+            side = self.entering[0]
+            entering = {'side': side, 'team': self.sides.get(side),
+                        'pick': PICKS[len(self.picks)]}
         results = None
         if rules.results:
             last = rules.results[-1]
-            results = {
-                'round': last['round'],
-                'base': {str(t): v for t, v in last['base'].items()},
-                'swing': {str(t): v for t, v in last['swing'].items()},
-                'roles': {str(t): r for t, r in last['roles'].items()},
-                'outcomes': [
-                    {'guesser': g, 'target': t, 'color': c, 'result': r,
-                     'moved': moved}
-                    for g, t, c, r, moved in last['outcomes']],
-            }
+            results = {key: last[key] for key in
+                       ('round', 'counts', 'points', 'scores', 'selections')}
         return {
             'phase': self.phase,
-            'teams': list(rules.teams),
-            'corners': {str(c): t for c, t in sorted(self.corners.items())},
+            'sides': dict(self.sides),
+            'teams': self.teams,
             'choosing_teams': self.choosing_teams,
             'round': rules.round,
             'rounds': rules.rounds,
             'time_left': rules.time_left(now),
-            'totals': {str(t): rules.totals[t] for t in rules.teams},
-            'bases': {str(t): dict(counts)
-                      for t, counts in self.bases.items()},
+            'totals': dict(rules.totals),
+            'zones': {zone: dict(counts)
+                      for zone, counts in self.zones.items()},
             'entering': entering,
-            'roles_done': [t for t in rules.teams if t in rules.roles],
+            'selections_done': [side for side in PRIMARY
+                                if side in rules.selections],
             'message': self.message,
-            'waiting': [{'team': t, 'color': c} for t, c in self.waiting],
-            'guesses': [{'guesser': g, 'target': t, 'color': c}
-                        for (g, t), c in rules.guesses.items()],
             'results': results,
         }

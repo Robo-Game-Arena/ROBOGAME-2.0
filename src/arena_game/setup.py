@@ -26,7 +26,8 @@ setup(
     zip_safe=True,
     maintainer='gmucradl',
     maintainer_email='gmucradl@todo.todo',
-    description='The star and decoy token game on the ROBOGAME arena',
+    description='The token game on the ROBOGAME arena, with bases, '
+                'neutral zones and a Helper team',
     license='Apache-2.0',
     tests_require=['pytest'],
     entry_points={

@@ -1,59 +1,71 @@
-import rclpy
-from rclpy.node import Node
+from arena_perception import robot_commands
 
 from geometry_msgs.msg import Twist
+
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
+
 from sensor_msgs.msg import Joy
 from std_msgs.msg import String
 
-from arena_perception import robot_commands
+# The same settings as the bridge's drive type publisher in
+# microcontroller_node.py, so this node gets the drive type the bridge kept
+# even when it starts later.
+DRIVE_TYPE_QOS = QoSProfile(
+    depth=1,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL
+)
 
 
 class Ps4TeleopNode(Node):
 
     def __init__(self):
-        super().__init__("ps4_teleop_node")
+        super().__init__('ps4_teleop_node')
 
-        self.declare_parameter("robot_id", 1)
-        self.declare_parameter("linear_axis", 1)
-        self.declare_parameter("steering_axis", 0)
-        self.declare_parameter("angular_axis", 3)
-        self.declare_parameter("max_linear_speed", 0.5)
-        self.declare_parameter("max_angular_speed", 1.5)
-        self.declare_parameter("deadzone", 0.05)
+        self.declare_parameter('robot_id', 1)
+        self.declare_parameter('linear_axis', 1)
+        self.declare_parameter('steering_axis', 0)
+        self.declare_parameter('angular_axis', 3)
+        self.declare_parameter('strafe_axis', 0)
+        self.declare_parameter('max_linear_speed', 0.5)
+        self.declare_parameter('max_angular_speed', 1.5)
+        self.declare_parameter('deadzone', 0.05)
 
-        self.declare_parameter("shoulder_up_button", 2)
-        self.declare_parameter("shoulder_down_button", 0)
-        self.declare_parameter("elbow_up_button", 1)
-        self.declare_parameter("elbow_down_button", 3)
-        self.declare_parameter("gripper_open_button", 5)
-        self.declare_parameter("gripper_close_button", 4)
-        self.declare_parameter("arm_repeat_period", 0.15)
-        self.declare_parameter("input_timeout", 0.5)
+        self.declare_parameter('shoulder_up_button', 2)
+        self.declare_parameter('shoulder_down_button', 0)
+        self.declare_parameter('elbow_up_button', 1)
+        self.declare_parameter('elbow_down_button', 3)
+        self.declare_parameter('gripper_open_button', 5)
+        self.declare_parameter('gripper_close_button', 4)
+        self.declare_parameter('arm_repeat_period', 0.15)
+        self.declare_parameter('input_timeout', 0.5)
 
-        self.robot_id = self.get_parameter("robot_id").value
-        self.linear_axis = self.get_parameter("linear_axis").value
-        self.steering_axis = self.get_parameter("steering_axis").value
-        self.angular_axis = self.get_parameter("angular_axis").value
-        self.max_linear_speed = self.get_parameter("max_linear_speed").value
-        self.max_angular_speed = self.get_parameter("max_angular_speed").value
-        self.deadzone = self.get_parameter("deadzone").value
-        self.input_timeout = self.get_parameter("input_timeout").value
+        self.robot_id = self.get_parameter('robot_id').value
+        self.linear_axis = self.get_parameter('linear_axis').value
+        self.steering_axis = self.get_parameter('steering_axis').value
+        self.angular_axis = self.get_parameter('angular_axis').value
+        self.strafe_axis = self.get_parameter('strafe_axis').value
+        self.max_linear_speed = self.get_parameter('max_linear_speed').value
+        self.max_angular_speed = self.get_parameter('max_angular_speed').value
+        self.deadzone = self.get_parameter('deadzone').value
+        self.input_timeout = self.get_parameter('input_timeout').value
 
         self.held_arm_buttons = {
-            self.get_parameter("shoulder_up_button").value:
+            self.get_parameter('shoulder_up_button').value:
                 robot_commands.SHOULDER_UP,
-            self.get_parameter("shoulder_down_button").value:
+            self.get_parameter('shoulder_down_button').value:
                 robot_commands.SHOULDER_DOWN,
-            self.get_parameter("elbow_up_button").value:
+            self.get_parameter('elbow_up_button').value:
                 robot_commands.ELBOW_UP,
-            self.get_parameter("elbow_down_button").value:
+            self.get_parameter('elbow_down_button').value:
                 robot_commands.ELBOW_DOWN,
         }
 
         self.pressed_arm_buttons = {
-            self.get_parameter("gripper_open_button").value:
+            self.get_parameter('gripper_open_button').value:
                 robot_commands.GRIPPER_OPEN,
-            self.get_parameter("gripper_close_button").value:
+            self.get_parameter('gripper_close_button').value:
                 robot_commands.GRIPPER_CLOSE,
         }
 
@@ -62,21 +74,32 @@ class Ps4TeleopNode(Node):
         self.last_joy_time = None
         self.stopped_for_lost_input = False
 
-        namespace = f"/robot_{self.robot_id}"
+        # The bridge publishes each robot's drive type after reading it.
+        # Until then the robot is driven as tank.
+        self.drive_type = robot_commands.DRIVE_TANK
+
+        namespace = f'/robot_{self.robot_id}'
 
         self.twist_publisher = self.create_publisher(
-            Twist, f"{namespace}/cmd_vel", 10
+            Twist, f'{namespace}/cmd_vel', 10
         )
         self.arm_publisher = self.create_publisher(
-            String, f"{namespace}/arm_command", 10
+            String, f'{namespace}/arm_command', 10
         )
 
         self.subscription = self.create_subscription(
-            Joy, "joy", self.joy_callback, 10
+            Joy, 'joy', self.joy_callback, 10
+        )
+
+        self.drive_type_subscription = self.create_subscription(
+            String,
+            f'{namespace}/drive_type',
+            self.drive_type_callback,
+            DRIVE_TYPE_QOS
         )
 
         self.arm_timer = self.create_timer(
-            self.get_parameter("arm_repeat_period").value,
+            self.get_parameter('arm_repeat_period').value,
             self.publish_held_arm_commands
         )
 
@@ -91,9 +114,32 @@ class Ps4TeleopNode(Node):
         )
 
         self.get_logger().info(
-            f"PS4 teleop node started for robot {self.robot_id}, driving "
-            f"with axis {self.linear_axis}, steering with axis "
-            f"{self.steering_axis} and spinning with axis {self.angular_axis}"
+            f'PS4 teleop node started for robot {self.robot_id}, driving '
+            f'with axis {self.linear_axis}, steering with axis '
+            f'{self.steering_axis} and spinning with axis {self.angular_axis}. '
+            f'Axis {self.strafe_axis} slides a mecanum robot sideways instead '
+            'of steering'
+        )
+
+    def drive_type_callback(self, message: String):
+        if message.data == robot_commands.DRIVE_MECANUM:
+            drive_type = robot_commands.DRIVE_MECANUM
+        else:
+            drive_type = robot_commands.DRIVE_TANK
+
+        if drive_type == self.drive_type:
+            return
+
+        self.drive_type = drive_type
+
+        if drive_type == robot_commands.DRIVE_MECANUM:
+            stick_action = f'axis {self.strafe_axis} slides it sideways'
+        else:
+            stick_action = f'axis {self.steering_axis} steers'
+
+        self.get_logger().info(
+            f'Robot {self.robot_id} drive type is {drive_type}: '
+            f'{stick_action} and axis {self.angular_axis} spins it'
         )
 
     def warn_when_no_input(self):
@@ -103,8 +149,8 @@ class Ps4TeleopNode(Node):
             return
 
         self.get_logger().warning(
-            f"No controller input on {self.subscription.topic_name} yet. "
-            "Is the controller for this robot turned on?"
+            f'No controller input on {self.subscription.topic_name} yet. '
+            'Is the controller for this robot turned on?'
         )
 
     def stop_when_input_lost(self):
@@ -123,7 +169,7 @@ class Ps4TeleopNode(Node):
         self.publish_twist([])
 
         self.get_logger().warning(
-            f"Lost controller input for robot {self.robot_id}, stopping it"
+            f'Lost controller input for robot {self.robot_id}, stopping it'
         )
 
     def apply_deadzone(self, value):
@@ -149,6 +195,15 @@ class Ps4TeleopNode(Node):
         self.button_states = list(message.buttons)
 
     def publish_twist(self, axes):
+        if self.drive_type == robot_commands.DRIVE_MECANUM:
+            twist = self.mecanum_twist(axes)
+        else:
+            twist = self.tank_twist(axes)
+
+        self.twist_publisher.publish(twist)
+        self.log_drive_command(twist)
+
+    def tank_twist(self, axes):
         # joy reports up and left as positive, the same way a Twist counts
         # forward and a left turn, so the sticks are used as they are. The
         # left stick steers while driving and the right stick spins in place,
@@ -161,17 +216,46 @@ class Ps4TeleopNode(Node):
         twist = Twist()
         twist.linear.x = stick_forward * self.max_linear_speed
         twist.angular.z = stick_left * self.max_angular_speed
+        return twist
 
-        self.twist_publisher.publish(twist)
-        self.log_drive_command(twist)
+    def mecanum_twist(self, axes):
+        # The left stick drives and slides sideways instead of steering, and
+        # the right stick spins in place. joy reports left as positive, the
+        # same way a Twist counts linear.y, so the strafe axis is used as it
+        # is.
+        stick_forward = self.read_axis(axes, self.linear_axis)
+        stick_slide_left = self.read_axis(axes, self.strafe_axis)
+        stick_spin_left = self.read_axis(axes, self.angular_axis)
+
+        twist = Twist()
+        twist.linear.x = stick_forward * self.max_linear_speed
+        twist.linear.y = stick_slide_left * self.max_linear_speed
+        twist.angular.z = stick_spin_left * self.max_angular_speed
+        return twist
 
     def log_drive_command(self, twist):
-        command = robot_commands.twist_to_drive_command(
-            twist.linear.x,
-            twist.angular.z,
-            0.1,
-            0.1
-        )
+        if self.drive_type == robot_commands.DRIVE_MECANUM:
+            command = robot_commands.twist_to_mecanum_drive_command(
+                twist.linear.x,
+                twist.linear.y,
+                twist.angular.z,
+                0.1,
+                0.1
+            )
+            speeds = (
+                f'linear={twist.linear.x:.2f} strafe={twist.linear.y:.2f} '
+                f'angular={twist.angular.z:.2f}'
+            )
+        else:
+            command = robot_commands.twist_to_drive_command(
+                twist.linear.x,
+                twist.angular.z,
+                0.1,
+                0.1
+            )
+            speeds = (
+                f'linear={twist.linear.x:.2f} angular={twist.angular.z:.2f}'
+            )
 
         if command == self.last_drive_command:
             return
@@ -179,8 +263,7 @@ class Ps4TeleopNode(Node):
         self.last_drive_command = command
 
         self.get_logger().info(
-            f"Robot {self.robot_id} drive {command} "
-            f"linear={twist.linear.x:.2f} angular={twist.angular.z:.2f}"
+            f'Robot {self.robot_id} drive {command} {speeds}'
         )
 
     def publish_pressed_arm_commands(self, buttons):
@@ -201,7 +284,7 @@ class Ps4TeleopNode(Node):
         message.data = command
         self.arm_publisher.publish(message)
 
-        self.get_logger().info(f"Robot {self.robot_id} arm {command}")
+        self.get_logger().info(f'Robot {self.robot_id} arm {command}')
 
 
 def main(args=None):
@@ -219,5 +302,5 @@ def main(args=None):
             rclpy.shutdown()
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

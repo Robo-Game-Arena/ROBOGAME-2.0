@@ -61,6 +61,35 @@ The characters the bridge writes over BLE are documented in
 [PROTOCOL.md](https://github.com/Robo-Game-Arena/robogame-esp/blob/main/PROTOCOL.md)
 in the firmware repository.
 
+## Mecanum robots
+
+A robot flashed with `-D MECANUM_WHEELS=true` in its `build_flags` can slide
+sideways. Straight after connecting, the bridge reads the robot's command
+characteristic. A robot that answers `drive=mecanum` gets the mecanum speed
+command `M` instead of `V`, with `linear.y` divided by `full_linear_speed`
+as the strafe, positive to the left. With `drive_mode:=letters` it also gets
+`Q` and `E` to slide left and right. Every other robot is driven exactly as
+before, including one running firmware from before mecanum support, which
+answers the read with nothing.
+
+The bridge never sends `M`, `Q` or `E` to a robot until a read on its
+current connection says `drive=mecanum`. Older firmware reads the speed
+bytes after `M` as commands, and a team may reflash a robot between
+connections, so a robot counts as tank again as soon as it disconnects.
+
+The bridge publishes each robot's drive type, `tank` or `mecanum`, on
+`/robot_<id>/drive_type`, and keeps the latest value for nodes that start
+later:
+
+```
+ros2 topic echo /robot_3/drive_type
+```
+
+The `M` command and how the robot mixes it into four wheel speeds are
+documented under
+[Mecanum speed command](https://github.com/Robo-Game-Arena/robogame-esp/blob/main/PROTOCOL.md#mecanum-speed-command)
+in the firmware's PROTOCOL.md.
+
 ## Install
 
 `install.sh` installs ROS2 Jazzy if it is missing, pulls the build tools and
@@ -164,7 +193,8 @@ is powered on.
 A DualShock 4 reports axis 0 as the left stick X, axis 1 as the left stick
 Y, axis 2 as L2, axis 3 as the right stick X, axis 4 as the right stick Y
 and axis 5 as R2. Driving uses axis 1, steering uses axis 0 and spinning in
-place uses axis 3.
+place uses axis 3. On a mecanum robot, axis 0 slides the robot sideways
+instead of steering. That axis is the `strafe_axis` parameter.
 
 Triggers rest at full deflection rather than centred, so using one as a
 drive or turn axis makes the robot move on its own. Each teleop node logs
@@ -185,6 +215,20 @@ same thing for every robot and for autonomy.
 | Triangle, Cross | Shoulder up, shoulder down |
 | Circle, Square | Elbow up, elbow down |
 | R1, L1 | Gripper open, gripper close |
+
+On a robot that reports mecanum wheels only the left stick changes:
+
+| Input | Action on a mecanum robot |
+| --- | --- |
+| Left stick up and down | Drive forward and back |
+| Left stick left and right | Slide left and right without turning |
+| Right stick | Spin in place |
+| Buttons | The same as on any other robot |
+
+Pushing the left stick diagonally drives and slides at the same time. Each
+teleop node switches mappings when the bridge publishes its robot's drive
+type, and logs `Robot <id> drive type is mecanum` or `... is tank`. Until
+then, and again whenever the robot disconnects, the left stick steers.
 
 ## Dependencies
 

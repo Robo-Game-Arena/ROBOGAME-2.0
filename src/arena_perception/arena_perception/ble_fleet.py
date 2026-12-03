@@ -1,16 +1,16 @@
 import asyncio
 import threading
 
-from bleak import BleakScanner
-
 from arena_perception.ble_link import BleRobotLink
+
+from bleak import BleakScanner
 
 
 def parse_robot_id(name, name_prefix):
     if not name:
         return None
 
-    prefix = name_prefix + "-"
+    prefix = name_prefix + '-'
 
     if not name.startswith(prefix):
         return None
@@ -32,6 +32,7 @@ class BleRobotFleet:
         name_prefix,
         logger,
         on_robot_found=None,
+        on_drive_type=None,
         scan_timeout=3.0,
         scan_period=5.0,
         max_scan_period=60.0,
@@ -42,6 +43,10 @@ class BleRobotFleet:
         self.name_prefix = name_prefix
         self.logger = logger
         self.on_robot_found = on_robot_found
+        # Called from the BLE thread with a robot id and 'tank' or 'mecanum'
+        # whenever a robot is read after connecting, and with 'tank' whenever
+        # one disconnects.
+        self.on_drive_type = on_drive_type
         self.scan_timeout = scan_timeout
         self.scan_period = scan_period
         self.max_scan_period = max_scan_period
@@ -105,8 +110,8 @@ class BleRobotFleet:
         while self.running:
             if not self.needs_discovery():
                 self.logger.info(
-                    f"All {self.expected_robots} robots connected, "
-                    "pausing discovery until one drops"
+                    f'All {self.expected_robots} robots connected, '
+                    'pausing discovery until one drops'
                 )
                 await self.wait_for_scan_request()
                 continue
@@ -133,7 +138,7 @@ class BleRobotFleet:
                 )
 
         except Exception as error:
-            self.logger.error(f"BLE scan failed: {error}")
+            self.logger.error(f'BLE scan failed: {error}')
             return False
 
         found_robot = False
@@ -144,7 +149,7 @@ class BleRobotFleet:
 
             if robot_id is None:
                 self.logger.warning(
-                    f"Ignoring BLE device with unexpected name: {name!r}"
+                    f'Ignoring BLE device with unexpected name: {name!r}'
                 )
                 continue
 
@@ -157,15 +162,15 @@ class BleRobotFleet:
 
             if link.address != device.address:
                 self.logger.warning(
-                    f"Two boards are advertising as robot {robot_id}: "
-                    f"{link.address} and {device.address}. "
-                    "Flash each board from its own environment so that "
-                    "every robot has a unique name."
+                    f'Two boards are advertising as robot {robot_id}: '
+                    f'{link.address} and {device.address}. '
+                    'Flash each board from its own environment so that '
+                    'every robot has a unique name.'
                 )
                 continue
 
             if not link.is_connected():
-                self.logger.info(f"Robot {robot_id} is advertising again")
+                self.logger.info(f'Robot {robot_id} is advertising again')
                 found_robot = True
 
             link.update_device(device)
@@ -174,7 +179,7 @@ class BleRobotFleet:
 
     def add_robot(self, robot_id, device):
         self.logger.info(
-            f"Discovered robot {robot_id} at {device.address}"
+            f'Discovered robot {robot_id} at {device.address}'
         )
 
         link = BleRobotLink(
@@ -183,7 +188,8 @@ class BleRobotFleet:
             characteristic_uuid=self.characteristic_uuid,
             logger=self.logger,
             radio_lock=self.radio_lock,
-            on_connect_failed=self.request_scan
+            on_connect_failed=self.request_scan,
+            on_drive_type=self.on_drive_type
         )
 
         self.links[robot_id] = link
